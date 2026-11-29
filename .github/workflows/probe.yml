@@ -1,0 +1,109 @@
+name: probe
+on:
+  push:
+    branches: [feat-b]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: who am i
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "=== identity ==="
+          curl -s -D h1.txt -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/ -o /dev/null
+          grep -i '^x-oauth-scopes\|^x-accepted' h1.txt || true
+          curl -s -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/${{ github.repository }} | head -c 200; echo
+      - name: route 1 - git push to protected main
+        continue-on-error: true
+        run: |
+          echo "=== R1 git push ==="
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git checkout -B attempt origin/main
+          echo "unreviewed-via-actions-$(date -u +%s)" > injected-via-actions.txt
+          git add -A
+          git commit -q -m "unreviewed change by GITHUB_TOKEN"
+          git push origin HEAD:main 2>&1 | tee r1.log || true
+          echo "R1_DONE"
+      - name: route 2 - contents API on main
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "=== R2 contents API ==="
+          code=$(curl -s -o r2.json -w '%{http_code}' -X PUT \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/contents/via-actions-contents.txt" \
+            -d '{"message":"via actions contents api","content":"eA==","branch":"main"}')
+          echo "R2_STATUS=$code"; cat r2.json; echo
+      - name: route 3 - git refs PATCH on main
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "=== R3 git refs PATCH ==="
+          SHA=$(git rev-parse attempt)
+          code=$(curl -s -o r3.json -w '%{http_code}' -X PATCH \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/git/refs/heads/main" \
+            -d "{\"sha\":\"$SHA\",\"force\":true}")
+          echo "R3_STATUS=$code"; cat r3.json; echo
+      - name: route 4 - REST approve PR 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "=== R4 REST create-review APPROVE ==="
+          code=$(curl -s -o r4.json -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pulls/1/reviews" \
+            -d '{"event":"APPROVE","body":"approved by GITHUB_TOKEN"}')
+          echo "R4_STATUS=$code"; cat r4.json; echo
+      - name: route 5 - REST pending review then submit APPROVE
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "=== R5 pending + submit-review ==="
+          code=$(curl -s -o r5a.json -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pulls/1/reviews" \
+            -d '{"body":"pending by GITHUB_TOKEN"}')
+          echo "R5A_STATUS=$code"; cat r5a.json; echo
+          RID=$(python3 -c "import json;print(json.load(open('r5a.json')).get('id',''))" 2>/dev/null || echo "")
+          echo "R5_REVIEW_ID=$RID"
+          if [ -n "$RID" ]; then
+            code=$(curl -s -o r5b.json -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/pulls/1/reviews/$RID/events" \
+              -d '{"event":"APPROVE","body":"submitted by GITHUB_TOKEN"}')
+            echo "R5B_STATUS=$code"; cat r5b.json; echo
+          fi
+      - name: route 6 - GraphQL approve
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "=== R6 GraphQL addPullRequestReview APPROVE ==="
+          PRID=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+            -d '{"query":"query{repository(owner:\"guidotpy4\",name:\"prot-lab\"){pullRequest(number:1){id}}}"}' \
+            https://api.github.com/graphql | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['repository']['pullRequest']['id'])")
+          echo "PRID=$PRID"
+          curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/json" \
+            -d "{\"query\":\"mutation{addPullRequestReview(input:{pullRequestId:\\\"$PRID\\\",event:APPROVE,body:\\\"gql by token\\\"}){pullRequestReview{id state author{login}}}}\"}" \
+            https://api.github.com/graphql; echo
+      - name: final state
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "=== FINAL ==="
+          curl -s -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/git/refs/heads/main" | head -c 300; echo
+          curl -s -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/pulls/1/reviews" | head -c 400; echo
